@@ -60,10 +60,12 @@ jobs:
           sudo tar -xzf /tmp/wasi-sdk.tar.gz -C /opt
           echo "WASI_SDK_PATH=/opt/wasi-sdk-30.0-x86_64-linux" >> "$GITHUB_ENV"
       - name: Install the host clang
-        # gecko's host tools need clang >= 19; the runner's default is 18.
+        # gecko needs a host clang >= 19, where the runner's default is 18, and
+        # that LLVM's llvm-objdump. The packages are Dockerfile.engine's.
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-19
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 libclang-19-dev llvm-19-dev lld-19
           echo "HOST_CC=clang-19" >> "$GITHUB_ENV"
           echo "HOST_CXX=clang++-19" >> "$GITHUB_ENV"
       - name: Install rust (wasm32-wasip1) + cbindgen
