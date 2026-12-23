@@ -15,9 +15,9 @@ name: release
 #                                    module (build/wasm2go/internal/internal/
 #                                    wasm2go), self-contained after bundle-gomod,
 #                                    which go-spidermonkey downloads and extracts.
-#   * spidermonkey_wasm2go.sha256  — sha256sum manifest of the tarball contents;
-#                                    doubles as the attestation subject-checksums
-#                                    so any extracted file verifies individually.
+#   * spidermonkey_wasm2go.sha256  — sha256sum manifest of the tarball contents.
+#                                    It is attested, so a file extracted from the
+#                                    tarball verifies through it.
 #
 # Releasing lives ONLY here, never in build.yml — so pull requests and main
 # pushes build and verify but never publish. No `tags:` trigger in build.yml
@@ -182,22 +182,17 @@ jobs:
             || { echo "::error::bundle go.mod missing — make bundle-gomod did not run"; exit 1; }
 
       - uses: actions/attest-build-provenance@v2
-        # Provenance for the wasm + the wasm2go bridge. Skipped on user-owned
-        # private repos (the attestations API rejects those); re-enables itself
-        # when the repo is public.
+        # The bundle's files are covered by the manifest, which is a subject
+        # itself: an attestation takes at most 1024 subjects, and the bundle has
+        # more files. Skipped on user-owned private repos (the attestations API
+        # rejects those); re-enables itself when the repo is public.
         if: github.event.repository.visibility == 'public'
         with:
           subject-path: |
             release/spidermonkey.wasm
             release/spidermonkey_wasm2go.go
-
-      - uses: actions/attest-build-provenance@v2
-        # wasm2go bundle: one attestation whose subjects are the per-file digests
-        # in the manifest, so any file extracted from the tarball verifies
-        # individually.
-        if: github.event.repository.visibility == 'public'
-        with:
-          subject-checksums: release/spidermonkey_wasm2go.sha256
+            release/spidermonkey_wasm2go.tar.gz
+            release/spidermonkey_wasm2go.sha256
 
       - uses: softprops/action-gh-release@v2
         with:

@@ -187,21 +187,17 @@ jobs:
               | xargs -0 sha256sum ) > release/spidermonkey_wasm2go.sha256
 
       - uses: actions/attest-build-provenance@v2
-        # Skipped on user-owned private repos (the attestations API rejects
-        # those); re-enables itself when the repo is public.
+        # The bundle's files are covered by the manifest, which is a subject
+        # itself: an attestation takes at most 1024 subjects, and the bundle has
+        # more files. Skipped on user-owned private repos (the attestations API
+        # rejects those); re-enables itself when the repo is public.
         if: github.event.repository.visibility == 'public'
         with:
           subject-path: |
             release/spidermonkey.wasm
             release/spidermonkey_wasm2go.go
-
-      - uses: actions/attest-build-provenance@v2
-        # wasm2go bundle: one attestation whose subjects are the per-file digests
-        # in the manifest, so any file extracted from the tarball verifies
-        # individually.
-        if: github.event.repository.visibility == 'public'
-        with:
-          subject-checksums: release/spidermonkey_wasm2go.sha256
+            release/spidermonkey_wasm2go.tar.gz
+            release/spidermonkey_wasm2go.sha256
 
       - uses: actions/upload-artifact@v4
         with:
