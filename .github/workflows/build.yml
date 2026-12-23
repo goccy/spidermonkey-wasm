@@ -128,7 +128,11 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: 'stable'
+          # The bundle's assembly is this compiler's output, rewritten by
+          # wasm2go, so the version is pinned to the series wasm2go is tested
+          # with. wasm2go v0.9.1 cannot read a jump table whose indirect jump
+          # Go 1.27 merged with another one.
+          go-version: '1.26.x'
 
       - name: Install wasmify + the protoc plugin
         run: |
