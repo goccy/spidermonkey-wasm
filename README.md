@@ -8,25 +8,26 @@ tests that keep the sandbox honest. It is the SpiderMonkey counterpart of
 [`python-wasm`](https://github.com/goccy/python-wasm) and
 [`perl-wasm`](https://github.com/goccy/perl-wasm).
 
-## The engine is not built here
+## The engine
 
-Building SpiderMonkey from mozilla-central takes hours and a full Gecko
-toolchain. The [StarlingMonkey](https://github.com/bytecodealliance/StarlingMonkey)
-project already publishes the wasm32-wasi build as a prebuilt
-`libspidermonkey.a` plus public headers, compiled with `--disable-jit
---enable-portable-baseline-interp`. The `starlingmonkey` submodule pins the
-engine version; `scripts/fetch-spidermonkey.sh` reads that pin and downloads the
-matching archive.
+The engine is built from Mozilla's own source, at the Firefox release
+`engine.env` pins. `scripts/build-engine-intl.sh` checks that tag out, applies a
+small set of patches for wasm32-wasi, and builds `libspidermonkey.a` and its
+public headers with `--disable-jit --enable-portable-baseline-interp`, with ICU
+(`Intl`), Temporal, shared memory and wasi-threads. Moving to another Firefox
+release is a change of `engine.env`, plus whatever patches no longer apply: the
+script stops at the first one that does not.
 
-Nothing else from StarlingMonkey is used. Its runtime is a WASI 0.2 component
-with `fetch`, WHATWG Streams and an event loop; we want a WASI preview-1 core
-module with none of that — every builtin is attack surface, and `wasm2go`
-consumes preview-1 core modules.
+`make engine` runs that build in a Linux container, because Mozilla's build
+system does not cross-compile to wasi from macOS. CI runs it as a job of its own
+and caches the result.
 
-The archive is not self-contained. SpiderMonkey's string conversions live in the
-`encoding_rs` Rust crate, reached through `encoding_c` / `encoding_c_mem`, so
-`rust/` bundles those into a staticlib, taken from the same submodule that pins
-the engine because the two must agree on an ABI.
+The `starlingmonkey` submodule is
+[StarlingMonkey](https://github.com/bytecodealliance/StarlingMonkey), of which
+only the glue crates between SpiderMonkey and Rust are used. Its runtime is a
+WASI 0.2 component with `fetch`, WHATWG Streams and an event loop; we want a WASI
+preview-1 core module with none of that — every builtin is attack surface, and
+`wasm2go` consumes preview-1 core modules.
 
 ## The API
 
@@ -69,6 +70,11 @@ interrupt twice with two different reasons and diffing `JSContext`'s memory (see
 the interrupt permanently armed, which costs about 20% on a tight loop but is
 otherwise identical.
 
+A builtin that runs for minutes without reaching a loop head never sees that
+word. The generated Go code therefore also counts the steps it takes
+(`WASM2GO_STEP_BUDGET`), so that the host can stop the instance itself, whatever
+it is running. That ends the instance, where the interrupt leaves it usable.
+
 The termination is an **uncatchable** exception: a script cannot swallow it with
 `try { while (true) {} } catch (e) {}`. That is a stronger guarantee than the
 Perl embedding gets, where an `eval {}` catches the `croak`.
@@ -88,12 +94,13 @@ the instance.
 ## Building
 
 ```sh
-make wasm    # the whole pipeline, exactly as CI runs it
+make engine  # build SpiderMonkey itself, once per engine release
+make wasm    # everything after that, exactly as CI runs it
 make smoke   # run tests/smoke.cc under wasmtime, in both interrupt modes
 make help    # every target
 ```
 
-`make wasm` fetches the engine and builds the Rust staticlib (`make deps`), parses
+`make wasm` unpacks the engine and builds the Rust staticlib (`make deps`), parses
 `js.h`, generates the proto and the C++ dispatcher, links `build/spidermonkey.wasm`,
 transpiles it to Go under `build/wasm2go/`, and stamps the bundle's `go.mod`. The
 link is a ThinLTO pass over the whole engine, so budget about a minute and several
@@ -106,8 +113,8 @@ than generated — there is no native build to capture, so nothing regenerates i
 520 MB `deps/` tree.
 
 Unlike python-wasm, this pipeline runs on the host rather than inside
-`ghcr.io/goccy/wasmify`: the image carries no Rust toolchain, and the engine
-arrives prebuilt, so there is no heavy native build for a container to cache.
+`ghcr.io/goccy/wasmify`: the image carries no Rust toolchain, and the engine, the
+one heavy build, has a container of its own.
 
 `make smoke` is the fastest way to tell whether a SpiderMonkey bump broke the
 engine layer or the Go layer: it links the same `js.cc` the shipped wasm uses and

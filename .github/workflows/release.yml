@@ -38,7 +38,9 @@ permissions:
 
 env:
   # Keep in lock-step with build.yml.
-  WASMIFY_VERSION: v0.5.3
+  # A commit of goccy/wasmify, the first with wasm2go v0.9.1 and the
+  # WASM2GO_STEP_BUDGET switch the Makefile uses.
+  WASMIFY_VERSION: 6922df87a713fc0bc3a98def4527feb805664075
 
 jobs:
   # Build the with-Intl engine from source (ICU + Temporal + shared memory +
@@ -57,10 +59,18 @@ jobs:
             https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-30/wasi-sdk-30.0-x86_64-linux.tar.gz
           sudo tar -xzf /tmp/wasi-sdk.tar.gz -C /opt
           echo "WASI_SDK_PATH=/opt/wasi-sdk-30.0-x86_64-linux" >> "$GITHUB_ENV"
-      - name: Install rust 1.88 (wasm32-wasip1) + cbindgen
+      - name: Install the host clang
+        # gecko's host tools need clang >= 19; the runner's default is 18.
         run: |
-          rustup toolchain install 1.88.0 --profile minimal
-          rustup default 1.88.0
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19
+          echo "HOST_CC=clang-19" >> "$GITHUB_ENV"
+          echo "HOST_CXX=clang++-19" >> "$GITHUB_ENV"
+      - name: Install rust (wasm32-wasip1) + cbindgen
+        run: |
+          . ./engine.env
+          rustup toolchain install "$SM_RUST_CHANNEL" --profile minimal
+          rustup default "$SM_RUST_CHANNEL"
           rustup target add wasm32-wasip1
           cargo install cbindgen --locked
       - name: Cache engine build
@@ -70,7 +80,7 @@ jobs:
           # -threads keys this to the wasi-threads flavor: the bundle links with
           # --shared-memory, so every object (jsrust included) must carry
           # atomics+bulk-memory. Matches build.yml.
-          key: engine-intl-threads-${{ runner.os }}-${{ hashFiles('scripts/build-engine-intl.sh', 'starlingmonkey/cmake/spidermonkey.cmake') }}
+          key: engine-intl-threads-${{ runner.os }}-${{ hashFiles('scripts/build-engine-intl.sh', 'engine.env') }}
       - name: Build engine with Intl (wasi-threads)
         env:
           SPIDERMONKEY_THREADS: "1"
@@ -103,9 +113,8 @@ jobs:
 
       - uses: actions/checkout@v4
         with:
-          # StarlingMonkey is a submodule: it pins the SpiderMonkey version
-          # scripts/fetch-spidermonkey.sh downloads, and it carries the Rust
-          # crates rust/ links against.
+          # StarlingMonkey is a submodule: it carries the Rust crates rust/
+          # links against.
           submodules: recursive
 
       - name: Fetch the with-Intl engine archive
@@ -133,15 +142,15 @@ jobs:
           path: |
             .wasmify
             ~/.config/wasmify/bin
-          key: wasmify-${{ env.WASMIFY_VERSION }}-${{ runner.os }}-${{ hashFiles('wasmify.json', 'build.json', 'js.h', 'js.cc') }}
+          key: wasmify-${{ env.WASMIFY_VERSION }}-${{ runner.os }}-${{ hashFiles('engine.env', 'scripts/build-engine-intl.sh') }}-${{ hashFiles('wasmify.json', 'build.json', 'js.h', 'js.cc') }}
           restore-keys: |
-            wasmify-${{ env.WASMIFY_VERSION }}-${{ runner.os }}-
+            wasmify-${{ env.WASMIFY_VERSION }}-${{ runner.os }}-${{ hashFiles('engine.env', 'scripts/build-engine-intl.sh') }}-
 
-      - name: Cache the prebuilt engine + Rust staticlib
+      - name: Cache the Rust staticlib
         uses: actions/cache@v4
         with:
           path: rust/target
-          key: rustlib-${{ runner.os }}-${{ hashFiles('starlingmonkey/cmake/spidermonkey.cmake', 'starlingmonkey/rust-toolchain.toml', 'rust/Cargo.lock') }}
+          key: rustlib-${{ runner.os }}-${{ hashFiles('starlingmonkey/rust-toolchain.toml', 'rust/Cargo.lock') }}
 
       - name: Run the wasmify pipeline
         run: make wasm

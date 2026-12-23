@@ -196,10 +196,9 @@ int main() {
     }
 
     // Intl availability must match how the engine archive was built:
-    // SPIDERMONKEY_WASM_EXPECT_INTL=1 for --with-intl-api builds (see
-    // scripts/build-engine-intl.sh), unset for the --without-intl-api
-    // StarlingMonkey prebuilt. Asserting both directions keeps the two
-    // archive flavors from being swapped unnoticed.
+    // SPIDERMONKEY_WASM_EXPECT_INTL=1 for --with-intl-api builds (what
+    // scripts/build-engine-intl.sh produces), unset for an engine without it.
+    // Asserting both directions keeps the two from being swapped unnoticed.
     const bool expect_intl = std::getenv("SPIDERMONKEY_WASM_EXPECT_INTL") != nullptr;
     r = js_eval(h, "typeof Intl");
     check(expect_intl ? result_str(r, "object") : result_str(r, "undefined"),

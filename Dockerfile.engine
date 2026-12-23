@@ -6,12 +6,15 @@
 FROM ubuntu:24.04
 
 ARG WASI_SDK_VERSION=30
-ARG RUST_VERSION=1.88.0
+# The Makefile passes SM_RUST_CHANNEL from engine.env.
+ARG RUST_VERSION
 
 ENV DEBIAN_FRONTEND=noninteractive
+# gecko's host tools need clang >= 19; Ubuntu 24.04's default is 18.
+ENV HOST_CC=clang-19 HOST_CXX=clang++-19
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential ca-certificates clang curl git \
-        libclang-dev llvm-dev lld \
+        build-essential ca-certificates clang-19 curl git \
+        libclang-19-dev llvm-19-dev lld-19 \
         python3 python3-pip python3-venv \
         pkg-config unzip xz-utils zstd \
     && rm -rf /var/lib/apt/lists/*
