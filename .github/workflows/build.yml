@@ -35,9 +35,7 @@ permissions:
   attestations: write
 
 env:
-  # A commit of goccy/wasmify, the first with wasm2go v0.9.1 and the
-  # WASM2GO_STEP_BUDGET switch the Makefile uses.
-  WASMIFY_VERSION: 6922df87a713fc0bc3a98def4527feb805664075
+  WASMIFY_VERSION: v0.8.0
 
 jobs:
   # Build the with-Intl engine from source (ICU + Temporal + shared memory +
