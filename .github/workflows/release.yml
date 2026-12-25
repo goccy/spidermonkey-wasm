@@ -15,9 +15,9 @@ name: release
 #                                    module (build/wasm2go/internal/internal/
 #                                    wasm2go), self-contained after bundle-gomod,
 #                                    which go-spidermonkey downloads and extracts.
-#   * spidermonkey_wasm2go.sha256  — sha256sum manifest of the tarball contents;
-#                                    doubles as the attestation subject-checksums
-#                                    so any extracted file verifies individually.
+#   * spidermonkey_wasm2go.sha256  — sha256sum manifest of the tarball contents.
+#                                    It is attested, so a file extracted from the
+#                                    tarball verifies through it.
 #
 # Releasing lives ONLY here, never in build.yml — so pull requests and main
 # pushes build and verify but never publish. No `tags:` trigger in build.yml
@@ -38,7 +38,7 @@ permissions:
 
 env:
   # Keep in lock-step with build.yml.
-  WASMIFY_VERSION: v0.5.3
+  WASMIFY_VERSION: v0.8.0
 
 jobs:
   # Build the with-Intl engine from source (ICU + Temporal + shared memory +
@@ -57,10 +57,20 @@ jobs:
             https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-30/wasi-sdk-30.0-x86_64-linux.tar.gz
           sudo tar -xzf /tmp/wasi-sdk.tar.gz -C /opt
           echo "WASI_SDK_PATH=/opt/wasi-sdk-30.0-x86_64-linux" >> "$GITHUB_ENV"
-      - name: Install rust 1.88 (wasm32-wasip1) + cbindgen
+      - name: Install the host clang
+        # gecko needs a host clang >= 19, where the runner's default is 18, and
+        # that LLVM's llvm-objdump. The packages are Dockerfile.engine's.
         run: |
-          rustup toolchain install 1.88.0 --profile minimal
-          rustup default 1.88.0
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 libclang-19-dev llvm-19-dev lld-19
+          echo "HOST_CC=clang-19" >> "$GITHUB_ENV"
+          echo "HOST_CXX=clang++-19" >> "$GITHUB_ENV"
+      - name: Install rust (wasm32-wasip1) + cbindgen
+        run: |
+          . ./engine.env
+          rustup toolchain install "$SM_RUST_CHANNEL" --profile minimal
+          rustup default "$SM_RUST_CHANNEL"
           rustup target add wasm32-wasip1
           cargo install cbindgen --locked
       - name: Cache engine build
@@ -70,7 +80,7 @@ jobs:
           # -threads keys this to the wasi-threads flavor: the bundle links with
           # --shared-memory, so every object (jsrust included) must carry
           # atomics+bulk-memory. Matches build.yml.
-          key: engine-intl-threads-${{ runner.os }}-${{ hashFiles('scripts/build-engine-intl.sh', 'starlingmonkey/cmake/spidermonkey.cmake') }}
+          key: engine-intl-threads-${{ runner.os }}-${{ hashFiles('scripts/build-engine-intl.sh', 'engine.env') }}
       - name: Build engine with Intl (wasi-threads)
         env:
           SPIDERMONKEY_THREADS: "1"
@@ -103,9 +113,8 @@ jobs:
 
       - uses: actions/checkout@v4
         with:
-          # StarlingMonkey is a submodule: it pins the SpiderMonkey version
-          # scripts/fetch-spidermonkey.sh downloads, and it carries the Rust
-          # crates rust/ links against.
+          # StarlingMonkey is a submodule: it carries the Rust crates rust/
+          # links against.
           submodules: recursive
 
       - name: Fetch the with-Intl engine archive
@@ -118,7 +127,11 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: 'stable'
+          # The bundle's assembly is this compiler's output, rewritten by
+          # wasm2go, so the version is pinned to the series wasm2go is tested
+          # with. wasm2go v0.9.1 cannot read a jump table whose indirect jump
+          # Go 1.27 merged with another one.
+          go-version: '1.26.x'
 
       - name: Install wasmify + the protoc plugin
         run: |
@@ -133,15 +146,15 @@ jobs:
           path: |
             .wasmify
             ~/.config/wasmify/bin
-          key: wasmify-${{ env.WASMIFY_VERSION }}-${{ runner.os }}-${{ hashFiles('wasmify.json', 'build.json', 'js.h', 'js.cc') }}
+          key: wasmify-${{ env.WASMIFY_VERSION }}-${{ runner.os }}-${{ hashFiles('engine.env', 'scripts/build-engine-intl.sh') }}-${{ hashFiles('wasmify.json', 'build.json', 'js.h', 'js.cc') }}
           restore-keys: |
-            wasmify-${{ env.WASMIFY_VERSION }}-${{ runner.os }}-
+            wasmify-${{ env.WASMIFY_VERSION }}-${{ runner.os }}-${{ hashFiles('engine.env', 'scripts/build-engine-intl.sh') }}-
 
-      - name: Cache the prebuilt engine + Rust staticlib
+      - name: Cache the Rust staticlib
         uses: actions/cache@v4
         with:
           path: rust/target
-          key: rustlib-${{ runner.os }}-${{ hashFiles('starlingmonkey/cmake/spidermonkey.cmake', 'starlingmonkey/rust-toolchain.toml', 'rust/Cargo.lock') }}
+          key: rustlib-${{ runner.os }}-${{ hashFiles('starlingmonkey/rust-toolchain.toml', 'rust/Cargo.lock') }}
 
       - name: Run the wasmify pipeline
         run: make wasm
@@ -167,22 +180,17 @@ jobs:
             || { echo "::error::bundle go.mod missing — make bundle-gomod did not run"; exit 1; }
 
       - uses: actions/attest-build-provenance@v2
-        # Provenance for the wasm + the wasm2go bridge. Skipped on user-owned
-        # private repos (the attestations API rejects those); re-enables itself
-        # when the repo is public.
+        # The bundle's files are covered by the manifest, which is a subject
+        # itself: an attestation takes at most 1024 subjects, and the bundle has
+        # more files. Skipped on user-owned private repos (the attestations API
+        # rejects those); re-enables itself when the repo is public.
         if: github.event.repository.visibility == 'public'
         with:
           subject-path: |
             release/spidermonkey.wasm
             release/spidermonkey_wasm2go.go
-
-      - uses: actions/attest-build-provenance@v2
-        # wasm2go bundle: one attestation whose subjects are the per-file digests
-        # in the manifest, so any file extracted from the tarball verifies
-        # individually.
-        if: github.event.repository.visibility == 'public'
-        with:
-          subject-checksums: release/spidermonkey_wasm2go.sha256
+            release/spidermonkey_wasm2go.tar.gz
+            release/spidermonkey_wasm2go.sha256
 
       - uses: softprops/action-gh-release@v2
         with:

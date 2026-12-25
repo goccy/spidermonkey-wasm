@@ -1,10 +1,9 @@
 /* js.h — thin SpiderMonkey embedding API exported to wasm / Go.
  *
  * This is the ONLY surface wasmify exports from libspidermonkey. SpiderMonkey's
- * full JSAPI stays internal; Go callers see just these functions. Pinned against
- * the SpiderMonkey the `starlingmonkey` submodule pins (see
- * scripts/fetch-spidermonkey.sh), currently Firefox 147, built for wasm32-wasi
- * with --disable-jit --enable-portable-baseline-interp.
+ * full JSAPI stays internal; Go callers see just these functions. Written
+ * against the SpiderMonkey release engine.env pins, built for wasm32-wasi with
+ * --disable-jit --enable-portable-baseline-interp.
  *
  * It is a C++ header (compiled into the wasmify bridge as C++): string OUTPUTS
  * use `std::string`, matching the bridge generator's string-output handling, and

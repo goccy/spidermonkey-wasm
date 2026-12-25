@@ -3,13 +3,10 @@
 # build-engine-intl.sh — build libspidermonkey.a for wasm32-wasi FROM SOURCE,
 # with the Intl API (ICU) ENABLED.
 #
-# The archive fetch-spidermonkey.sh downloads is StarlingMonkey's prebuilt,
-# which is configured --without-intl-api: no Intl, no Temporal, no regexp
-# \p{...} property escapes, no String.prototype.normalize, no full Unicode
-# case folding. Upstream SpiderMonkey supports ICU + Intl on wasi (Bugzilla
-# 1706949, RESOLVED FIXED; the tree carries intl/icu-patches/*wasi*), so the
-# gap is purely the mozconfig flag. This script reproduces StarlingMonkey's
-# engine build (see starlingmonkey/cmake/spidermonkey.cmake) minus that flag.
+# The source is the Mozilla release engine.env pins. Upstream SpiderMonkey
+# supports ICU + Intl on wasi (Bugzilla 1706949; the tree carries
+# intl/icu-patches/*wasi*). The mozconfig and the list of objects to package
+# started from StarlingMonkey's engine build, which leaves Intl out.
 #
 # Runs in CI (.github/workflows/engine.yml). A local run needs ~10 GB of
 # disk, python3.11+, rust with the wasm32-wasip1 target, cbindgen, a host
@@ -28,13 +25,9 @@ cd "$repo_root"
 
 : "${WASI_SDK_PATH:?set WASI_SDK_PATH to a wasi-sdk >= 30 install}"
 
-# The engine pin: same single source of truth fetch-spidermonkey.sh parses.
-sm_cmake=starlingmonkey/cmake/spidermonkey.cmake
-SM_TAG=$(sed -n 's/^set(SM_TAG \([A-Za-z0-9_]*\))$/\1/p' "$sm_cmake")
-if [[ -z ${SM_TAG:-} ]]; then
-    echo "error: could not parse SM_TAG from $sm_cmake" >&2
-    exit 1
-fi
+# The engine pin (repository, tag, Rust channel).
+. ./engine.env
+: "${SM_REPO_URL:?engine.env must set SM_REPO_URL}" "${SM_TAG:?engine.env must set SM_TAG}"
 echo "[engine] SM_TAG=$SM_TAG"
 
 # BUILD_ROOT relocates the (huge, case-sensitive) build tree. gecko cannot be
@@ -48,8 +41,8 @@ OBJ=$build_root/engine-obj
 PKG=$build_root/engine-pkg
 
 # --- source ------------------------------------------------------------------
-# bytecodealliance/firefox is the fork StarlingMonkey builds from; the tag
-# carries their wasi fixes for exactly this engine version.
+# Mozilla's release tag, unmodified: gecko's wasi support is upstream, and what
+# this embedding needs beyond it is applied below as targeted edits.
 # Reuse an existing checkout when it is already at the right tag: the tree is
 # ~5 GB and mach builds incrementally, so a cached BUILD_ROOT (a container
 # volume, say) turns a 15-minute rebuild into a 2-minute one. A checkout at a
@@ -57,8 +50,11 @@ PKG=$build_root/engine-pkg
 # are applied in place and re-applying them to an already-patched tree would
 # fail its own verification.
 if [[ -d $SRC/.git ]]; then
-    have=$(git -C "$SRC" describe --tags --exact-match 2>/dev/null || git -C "$SRC" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)
-    if [[ $have == "$SM_TAG" ]]; then
+    # Compare commits, not `git describe`: Mozilla puts several tags on one
+    # release commit and describe names whichever it likes.
+    have=$(git -C "$SRC" rev-parse HEAD 2>/dev/null || echo unknown)
+    want=$(git -C "$SRC" rev-parse --verify --quiet "refs/tags/$SM_TAG^{commit}" || echo absent)
+    if [[ $have == "$want" ]]; then
         echo "[engine] reusing cached checkout at $SM_TAG"
         git -C "$SRC" checkout -- . 2>/dev/null || true
         git -C "$SRC" clean -qfd 2>/dev/null || true
@@ -69,7 +65,7 @@ if [[ -d $SRC/.git ]]; then
 fi
 if [[ ! -d $SRC/.git ]]; then
     git clone --depth 1 --branch "$SM_TAG" \
-        https://github.com/bytecodealliance/firefox.git "$SRC"
+        "$SM_REPO_URL" "$SRC"
 fi
 
 # --- source patches ------------------------------------------------------------
@@ -230,25 +226,21 @@ grep -q 'spidermonkey-wasm] zero only the chunk header' "$f" || {
 # because wasi-libc's threads build provides pthreads on top of
 # wasi_thread_spawn (a goroutine, under wasm2go).
 if [[ -n ${SPIDERMONKEY_THREADS:-} ]]; then
-    f=$SRC/js/src/moz.build
-    perl -0pi -e 's{# WASI hasn.t supported thread yet so noop implementation is used\.\nelif CONFIG\["OS_ARCH"\] == "WASI":\n    UNIFIED_SOURCES \+= \[\n        "threading/noop/CpuCount\.cpp",\n        "threading/noop/NoopThread\.cpp",\n    \]\n}{# wasi-threads: pthreads come from wasi-libc, backed by wasi_thread_spawn.\nelif CONFIG["OS_ARCH"] == "WASI":\n    UNIFIED_SOURCES += [\n        "threading/posix/CpuCount.cpp",\n        "threading/posix/PosixThread.cpp",\n    ]\n}' "$f"
-    grep -q 'threading/posix/PosixThread.cpp' "$f" || {
+    f=$SRC/js/src/threading/moz.build
+    perl -0pi -e 's{# WASI hasn.t supported thread yet so noop implementation is used\.\nelif CONFIG\["OS_ARCH"\] == "WASI":\n    UNIFIED_SOURCES \+= \[\n        "noop/CpuCount\.cpp",\n        "noop/NoopThread\.cpp",\n    \]\n}{# wasi-threads: pthreads come from wasi-libc, backed by wasi_thread_spawn.\nelif CONFIG["OS_ARCH"] == "WASI":\n    UNIFIED_SOURCES += [\n        "posix/CpuCount.cpp",\n        "posix/PosixThread.cpp",\n    ]\n}' "$f"
+    if grep -q 'noop/NoopThread.cpp' "$f"; then
         echo "error: WASI threading patch no longer applies to $f" >&2
         exit 1
-    }
+    fi
 
-    # PlatformMutex.h / PlatformConditionVariable.h reserve a fixed dummy
-    # buffer for __wasi__ instead of sizing it from pthread_mutex_t /
-    # pthread_cond_t (they assume WASI has no pthreads). With the real posix
-    # implementations that buffer is too small — the static_assert fires. Let
-    # wasi size it from the pthread types like every other posix platform.
+    # PlatformMutex.h / PlatformConditionVariable.h leave the native member
+    # (and the pthread.h include) out for __wasi__, which they assume has no
+    # pthreads. With the real posix implementations wasi needs both, like every
+    # other posix platform. /g: each header carries the guard twice.
     for f in $SRC/mozglue/misc/PlatformMutex.h $SRC/mozglue/misc/PlatformConditionVariable.h; do
-        # /g: each header carries the guard TWICE (the pthread.h include and the
-        # platformData_ sizing). Patching only the first left the dummy buffer in
-        # place and the static_assert still fired.
-        perl -0pi -e 's/#if !defined\(XP_WIN\) && !defined\(__wasi__\)/#if !defined(XP_WIN)/g' "$f"
+        perl -0pi -e 's/#elif !defined\(__wasi__\)/#else/g' "$f"
         if grep -q '__wasi__' "$f"; then
-            echo "error: wasi platform-data patch left a __wasi__ guard in $f" >&2
+            echo "error: wasi pthread patch left a __wasi__ guard in $f" >&2
             exit 1
         fi
     done
@@ -275,7 +267,7 @@ if [[ -n ${SPIDERMONKEY_THREADS:-} ]]; then
         # The configure sandbox forbids bare `import`; @imports is its blessed
         # mechanism for pulling in environ.
         perl -0pi -e 's/\@checking\("for rust target triplet"\)\ndef rust_target_triple\(/\@checking("for rust target triplet")\n\@imports(_from="os", _import="environ")\ndef rust_target_triple(/' "$f"
-        perl -0pi -e 's/    rustc_target = detect_rustc_target\(\n        target, compiler_info, arm_target, rust_supported_targets\n    \)/    _override = environ.get("MOZ_RUST_TARGET_OVERRIDE")\n    if _override:\n        assert_rust_compile(target, _override, rustc)\n        return _override\n    rustc_target = detect_rustc_target(\n        target, compiler_info, arm_target, rust_supported_targets\n    )/' "$f"
+        perl -0pi -e 's/(    rustc_target = detect_rustc_target\(target, arm_target, rust_supported_targets\)\n    assert_rust_compile\(target, rustc_target, rustc\)\n    return rustc_target\n)/    _override = environ.get("MOZ_RUST_TARGET_OVERRIDE")\n    if _override:\n        assert_rust_compile(target, _override, rustc)\n        return _override\n$1/' "$f"
     fi
     grep -q 'MOZ_RUST_TARGET_OVERRIDE' "$f" || {
         echo "error: rust-target override patch no longer applies to $f" >&2
@@ -394,8 +386,7 @@ if [[ $(uname -s) == Darwin ]]; then
 fi
 
 # --- mozconfig -----------------------------------------------------------------
-# StarlingMonkey's release mozconfig, verbatim, with ONE change: no
-# --without-intl-api line, so the build defaults to --with-intl-api and
+# No --without-intl-api line, so the build defaults to --with-intl-api and
 # bundles ICU (data compiled in; wasi needs no filesystem for it).
 MOZCONFIG=$OBJ-mozconfig
 mkdir -p "$(dirname "$MOZCONFIG")"
@@ -459,7 +450,6 @@ ac_add_options --disable-shared-js
 ac_add_options --disable-tests
 ac_add_options --disable-clang-plugin
 ac_add_options --enable-jitspew
-ac_add_options --enable-js-streams
 ac_add_options --enable-portable-baseline-interp
 ac_add_options --prefix=$OBJ/dist
 ac_add_options --with-sysroot=$WASI_SDK_PATH/share/wasi-sysroot
@@ -493,14 +483,13 @@ mach_build
 
 # --- package -------------------------------------------------------------------
 # libspidermonkey.a = libjs_static.a + the mozglue/mfbt/memory objects that are
-# needed for linking but live outside it. The object list is StarlingMonkey's
+# needed for linking but live outside it. The list started from StarlingMonkey's
 # (SM_OBJ_FILES in cmake/spidermonkey.cmake).
 SM_OBJ_FILES=(
     memory/build/Unified_cpp_memory_build0.o
     memory/mozalloc/Unified_cpp_memory_mozalloc0.o
     mfbt/Unified_cpp_mfbt0.o
     mfbt/Unified_cpp_mfbt1.o
-    mozglue/misc/AutoProfilerLabel.o
     mozglue/misc/Debug.o
     mozglue/misc/Decimal.o
     mozglue/misc/MmapFaultHandler.o
@@ -559,7 +548,7 @@ for obj in "${SM_OBJ_FILES[@]}"; do
     "$WASI_SDK_PATH/bin/llvm-ar" -q "$PKG/libspidermonkey.a" "$OBJ/$obj"
 done
 if [[ $missing -ne 0 ]]; then
-    echo "error: the StarlingMonkey object list no longer matches this build" >&2
+    echo "error: the list of objects to package no longer matches this build" >&2
     exit 1
 fi
 

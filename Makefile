@@ -7,7 +7,7 @@
 # package is github.com/goccy/go-spidermonkey/internal, so its dir is
 # build/wasm2go/internal and the bundle nests one level deeper.
 WASM2GO_BUNDLE_DIR    := build/wasm2go/internal/internal/wasm2go
-WASM2GO_BUNDLE_GO_VER := 1.25.0
+WASM2GO_BUNDLE_GO_VER := 1.25.12
 
 # The full pipeline, top to bottom. Unlike python-wasm's, this one runs on the
 # host rather than inside ghcr.io/goccy/wasmify: the image carries no Rust
@@ -16,7 +16,7 @@ WASM2GO_BUNDLE_GO_VER := 1.25.0
 #
 # There is no `wasmify build` / `generate-build` phase either. Those capture a
 # native build and replay it under wasi-sdk; SpiderMonkey has no native build
-# here — the engine arrives prebuilt (see scripts/fetch-spidermonkey.sh) — so
+# here — the engine is built by `make engine` (scripts/build-engine-intl.sh) — so
 # build.json is a committed, stepless file and the archive reaches the link
 # through wasmify.json's wasm_build.prebuilt_archives.
 WASMIFY_PIPELINE = \
@@ -26,13 +26,17 @@ WASMIFY_PIPELINE = \
 	wasmify gen-proto && \
 	wasmify wasm-build --optimize --non-interactive && \
 	rm -rf build/wasm2go && \
-	buf generate --timeout 0 && \
+	WASM2GO_STEP_BUDGET=1 buf generate --timeout 0 && \
 	make bundle-gomod
 # `rm -rf build/wasm2go` so `buf generate` writes the bundle into a CLEAN tree:
 # protoc-gen-wasmify-go overwrites the files it emits but never deletes stale
 # ones, and the bundle's file SET depends on the wasm's size (a sub-threshold
 # wasm yields a single-package layout; a larger one yields base/ + pN). Mixing
 # two leftover sets in one package does not compile.
+#
+# `WASM2GO_STEP_BUDGET=1` makes the generated code count the steps it takes, which
+# is what lets a host stop an instance from outside (Module.Interrupt) while it
+# runs a builtin that never polls SpiderMonkey's own interrupt.
 #
 # `--timeout 0` disables buf's default 2-minute command timeout. The plugin
 # transpiles a 6.9k-function engine and, in its gcasm backend, compiles the
@@ -45,7 +49,10 @@ WASMIFY_PIPELINE = \
 # CONTAINER is Apple's `container` on macOS; set it to `docker` (or `podman`) to
 # use those instead — the flags below are common to all three.
 CONTAINER       ?= container
-ENGINE_IMAGE    ?= sm-engine-build
+# The Rust the engine release is built with is part of the image, and of its
+# name, so that an image made for another release is not taken for this one.
+SM_RUST_CHANNEL := $(shell sed -n 's/^SM_RUST_CHANNEL=//p' engine.env)
+ENGINE_IMAGE    ?= sm-engine-build-rust-$(SM_RUST_CHANNEL)
 # A named volume for BUILD_ROOT. It holds the ~5 GB gecko checkout and the
 # object dir, so keeping it turns a from-scratch engine build into an
 # incremental one (minutes, not tens of minutes). It also has to be a volume
@@ -73,9 +80,9 @@ tools:
 
 # Build the SpiderMonkey engine itself — the ONLY step that needs a container,
 # and the only way to change SpiderMonkey's own C++ (see the source patches in
-# scripts/build-engine-intl.sh). `make wasm` does NOT need this: it links the
-# prebuilt archive that already sits in deps/, so touching js.cc alone never
-# requires an engine build.
+# scripts/build-engine-intl.sh). `make wasm` links the archive this
+# leaves in build/ and deps/, so it has to run once per engine release
+# (engine.env); touching js.cc alone never requires another engine build.
 #
 # Why a container. gecko's mach supports only Linux and Windows hosts for a
 # wasi cross-build. On macOS it fails during host detection, before configure
@@ -119,13 +126,13 @@ engine-install:
 engine-image:
 	@if ! $(CONTAINER) image list 2>/dev/null | awk '{print $$1}' | grep -qx '$(ENGINE_IMAGE)'; then \
 		echo "==> building $(ENGINE_IMAGE) from Dockerfile.engine"; \
-		$(CONTAINER) build -t $(ENGINE_IMAGE) -f Dockerfile.engine .; \
+		$(CONTAINER) build -t $(ENGINE_IMAGE) --build-arg RUST_VERSION=$(SM_RUST_CHANNEL) -f Dockerfile.engine .; \
 	else \
 		echo "==> $(ENGINE_IMAGE) present"; \
 	fi
 
 # Materialise the two link inputs, neither of which is committed:
-#   deps/spidermonkey/   the prebuilt engine archive + headers (~520 MB)
+#   deps/spidermonkey/   the engine archive + headers (~520 MB), from `make engine`
 #   rust/target/         the Rust staticlib holding SpiderMonkey's string encoders
 deps:
 	bash scripts/fetch-spidermonkey.sh
@@ -173,7 +180,7 @@ smoke: deps
 # scratch. The committed inputs (wasmify.json, build.json, buf.{yaml,gen.yaml},
 # proto/wasmify, js.cc, js.h, rust/*.rs, rust/Cargo.*, scripts/, tests/, the
 # starlingmonkey submodule) survive. deps/ and rust/target survive too: they are
-# a pure function of the submodule pin and cost ~520 MB to refetch.
+# the engine build's output, which takes far longer to make than the rest.
 wasm-clean:
 	rm -rf .wasmify api-spec.json proto/spidermonkey.proto bridge build
 
@@ -181,10 +188,10 @@ all: wasm
 
 help:
 	@echo 'Targets:'
-	@echo '  wasm         Fetch deps, link spidermonkey.wasm, emit the wasm2go bundle'
-	@echo '  deps         Fetch the prebuilt engine + build the Rust staticlib'
-	@echo '  engine       Build SpiderMonkey itself in a container (only needed'
-	@echo '               to change SpiderMonkey C++; make wasm does not use it)'
+	@echo '  wasm         Link spidermonkey.wasm, emit the wasm2go bundle'
+	@echo '  deps         Unpack the engine archive + build the Rust staticlib'
+	@echo '  engine       Build SpiderMonkey itself in a container (once per'
+	@echo '               engine release, or to change SpiderMonkey C++)'
 	@echo '  tools        Install wasi-sdk and the tools wasmify.json declares'
 	@echo '  smoke        Run tests/smoke.cc under wasmtime, in both interrupt modes'
 	@echo '  bundle-gomod Stamp go.mod into the wasm2go bundle'

@@ -4,7 +4,7 @@
  * tiny js.h surface (js_new / js_eval / js_close / js_interrupt_*) that the
  * generator exports to Go.
  *
- * It depends on SpiderMonkey's PUBLIC JSAPI only — the prebuilt distribution
+ * It depends on SpiderMonkey's PUBLIC JSAPI only — the engine archive
  * ships no internal headers. The one place that would want an internal header
  * is locating JSContext::interruptBits_; discover_interrupt_bits() finds it at
  * runtime instead, and the runtime degrades gracefully when it cannot.
@@ -817,19 +817,17 @@ static bool call_go_module_loader(JSContext *cx, const std::string &specifier,
  * there is no loader does it fall back to reporting a "module not registered"
  * error and recording the specifier for the missing-modules retry protocol. */
 static JSObject *lookup_module(JSContext *cx, JS::HandleObject moduleRequest,
-                               JS::Handle<JSScript *> referrer) {
+                               JS::HandleValue referrer) {
     JS::RootedString specStr(cx, JS::GetModuleRequestSpecifier(cx, moduleRequest));
     if (!specStr) {
         return nullptr;
     }
     std::string spec = jsstring_to_utf8(cx, specStr);
     std::string ref;
-    if (referrer) {
-        JS::RootedValue priv(cx, JS::GetScriptPrivate(referrer));
-        if (priv.isString()) {
-            JS::RootedString refStr(cx, priv.toString());
-            ref = jsstring_to_utf8(cx, refStr);
-        }
+    JS::RootedValue priv(cx, JS::GetReferrerPrivate(referrer));
+    if (priv.isString()) {
+        JS::RootedString refStr(cx, priv.toString());
+        ref = jsstring_to_utf8(cx, refStr);
     }
     std::string resolved = resolve_specifier(spec, ref);
     JS::ModuleType type = JS::GetModuleRequestType(cx, moduleRequest);
@@ -875,12 +873,10 @@ static bool load_module_rejected(JSContext *cx, JS::Handle<JS::Value> hostDefine
 
 /* HostGetImportMetaProperties: this embedding defines one property, url —
  * the module's registry specifier (its module private). */
-static bool module_metadata(JSContext *cx, JS::Handle<JS::Value> privateValue,
-                            JS::Handle<JSObject *> metaObject) {
-    JS::RootedValue url(cx);
-    if (privateValue.isString()) {
-        url = privateValue;
-    } else {
+static bool module_metadata(JSContext *cx, JS::HandleObject module,
+                            JS::HandleObject metaObject) {
+    JS::RootedValue url(cx, JS::GetModulePrivate(module));
+    if (!url.isString()) {
         url = JS::StringValue(JS_GetEmptyString(cx));
     }
     return JS_DefineProperty(cx, metaObject, "url", url, JSPROP_ENUMERATE);
@@ -889,7 +885,7 @@ static bool module_metadata(JSContext *cx, JS::Handle<JS::Value> privateValue,
 /* HostLoadImportedModule: serves BOTH static imports (during
  * LoadRequestedModules) and dynamic import() (payload is the promise). Mirrors
  * js/src/shell/ModuleLoader.cpp, with the filesystem replaced by the registry. */
-static bool load_imported_module(JSContext *cx, JS::Handle<JSScript *> referrer,
+static bool load_imported_module(JSContext *cx, JS::HandleValue referrer,
                                  JS::HandleObject moduleRequest,
                                  JS::HandleValue hostDefined, JS::HandleValue payload,
                                  uint32_t lineNumber, JS::ColumnNumberOneOrigin columnNumber) {
@@ -923,7 +919,7 @@ static bool load_imported_module(JSContext *cx, JS::Handle<JSScript *> referrer,
          * after the current evaluation job, when the status is Evaluated —
          * continuing synchronously evaluates an Evaluating record and dies
          * with "module record has unexpected status". */
-        return JS::FinishLoadingImportedModule(cx, nullptr, moduleRequest, payload, module,
+        return JS::FinishLoadingImportedModule(cx, referrer, moduleRequest, payload, module,
                                                /* usePromise = */ true);
     }
     return JS::FinishLoadingImportedModule(cx, referrer, moduleRequest, payload, module,
@@ -1386,17 +1382,22 @@ std::string js_set(uint64_t h, uint64_t obj_handle, const char *name_p, uint32_t
  * A structured clone is how a value crosses agents (and how a SAB SHARES its
  * memory rather than copying). Serialization must run on the thread owning
  * the value's context, so a clone travels as a HANDLE — a heap
- * JSAutoStructuredCloneBuffer* the host owns: written on the sender's thread,
+ * JSStructuredCloneData* the host owns: written on the sender's thread,
  * read on the receiver's, freed by the host (js_clone_free). */
 
-/* SameProcess + shared-memory objects: a cloned SAB references the same
- * memory (that is what makes it shared); everything else is copied data.
- * The intra-cluster bit avoids the browser-flavoured COOP/COEP TypeError —
- * all agents here live in one process, one agent cluster by construction. */
-static JS::CloneDataPolicy shared_clone_policy() {
+/* What a clone of this scope may hold, for its writer and its reader alike.
+ * SameProcess allows shared-memory objects: a cloned SAB references the same
+ * memory (that is what makes it shared); everything else is copied data. A
+ * DifferentProcess clone must not hold any, and the engine asserts, in release
+ * builds too, that neither side allows them. The intra-cluster bit avoids the
+ * browser-flavoured COOP/COEP TypeError — all agents here live in one process,
+ * one agent cluster by construction. */
+static JS::CloneDataPolicy clone_policy(JS::StructuredCloneScope scope) {
     JS::CloneDataPolicy policy;
-    policy.allowSharedMemoryObjects();
-    policy.allowIntraClusterClonableSharedObjects();
+    if (scope == JS::StructuredCloneScope::SameProcess) {
+        policy.allowSharedMemoryObjects();
+        policy.allowIntraClusterClonableSharedObjects();
+    }
     return policy;
 }
 
@@ -1424,26 +1425,23 @@ static std::mutex g_clone_mu;
  * DifferentProcess forbids by design. */
 static uint64_t clone_handle_write(JSContext *cx, JS::HandleValue v,
                                    JS::StructuredCloneScope scope) {
-    JS::CloneDataPolicy policy;
-    if (scope == JS::StructuredCloneScope::SameProcess) {
-        policy.allowSharedMemoryObjects();
-        policy.allowIntraClusterClonableSharedObjects();
-    }
     std::lock_guard<std::mutex> lock(g_clone_mu);
-    auto clone = std::make_unique<JSAutoStructuredCloneBuffer>(scope, nullptr, nullptr);
-    if (!clone->write(cx, v, JS::UndefinedHandleValue, policy)) {
+    auto clone = std::make_unique<JSStructuredCloneData>(scope);
+    if (!JS_WriteStructuredClone(cx, v, clone.get(), scope, clone_policy(scope), nullptr, nullptr,
+                                 JS::UndefinedHandleValue)) {
         return 0;
     }
     return reinterpret_cast<uint64_t>(clone.release());
 }
 
 static bool clone_handle_read(JSContext *cx, uint64_t handle, JS::MutableHandleValue out) {
-    auto *clone = reinterpret_cast<JSAutoStructuredCloneBuffer *>(handle);
+    auto *clone = reinterpret_cast<JSStructuredCloneData *>(handle);
     if (!clone) {
         return false;
     }
     std::lock_guard<std::mutex> lock(g_clone_mu);
-    return clone->read(cx, out, shared_clone_policy(), nullptr, nullptr);
+    return JS_ReadStructuredClone(cx, *clone, clone->scope(), out,
+                                  clone_policy(clone->scope()), nullptr, nullptr);
 }
 
 /* Host side: clone the decoded value encoding into a clone handle (0 = the
@@ -1492,7 +1490,7 @@ std::string js_clone_read(uint64_t h, uint64_t clone_handle) {
 void js_clone_free(uint64_t clone_handle) {
     if (clone_handle) {
         std::lock_guard<std::mutex> lock(g_clone_mu);
-        delete reinterpret_cast<JSAutoStructuredCloneBuffer *>(clone_handle);
+        delete reinterpret_cast<JSStructuredCloneData *>(clone_handle);
     }
 }
 
@@ -1945,7 +1943,7 @@ std::string js_take_unhandled_rejections(uint64_t h) {
  * Values cross agents as STRUCTURED CLONES with shared-memory objects allowed
  * — the spec route: a cloned SharedArrayBuffer shares the SAME memory,
  * everything else is deep-copied data. A clone travels between threads as a
- * CLONE HANDLE (a heap JSAutoStructuredCloneBuffer*), owned by the host.
+ * CLONE HANDLE (a heap JSStructuredCloneData*), owned by the host.
  *
  * A thread here is a pthread, which wasi-libc turns into a wasi_thread_spawn —
  * which wasm2go runs on a GOROUTINE. So the whole chain is: guest JS agent ->
@@ -2727,11 +2725,9 @@ uint64_t js_new(uint32_t max_heap_bytes, uint32_t native_stack_quota_bytes) {
     static JSClass global_class = {"global", JSCLASS_GLOBAL_FLAGS, &JS::DefaultGlobalClassOps};
 
     JS::RealmOptions options;
-    /* Expose SharedArrayBuffer + Atomics when the engine carries them (the
-     * with-intl source build does; StarlingMonkey's prebuilt is configured
-     * --disable-shared-memory and ignores this). A single agent needs no
-     * threads for them: non-blocking Atomics are ordinary operations, and a
-     * blocking wait either throws or times out per [[CanBlock]]. */
+    /* Expose SharedArrayBuffer + Atomics. A single agent needs no threads for
+     * them: non-blocking Atomics are ordinary operations, and a blocking wait
+     * either throws or times out per [[CanBlock]]. */
     options.creationOptions().setSharedMemoryAndAtomicsEnabled(true);
     /* The Rooted and the AutoRealm must be destroyed BEFORE any
      * JS_DestroyContext on the failure paths — a Rooted destructor writes the
